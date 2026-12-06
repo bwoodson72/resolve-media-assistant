@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QFileDialog, QLineEdit, QComboBox, QCheckBox,
     QTableWidget, QTableWidgetItem, QProgressBar, QMessageBox, QPlainTextEdit,
     QHeaderView, QTabWidget)
+from .history import History
 from .engine import inspect, plan, command, dependencies, progress_fraction, explain_error
 
 class Scanner(QThread):
@@ -34,6 +35,12 @@ class Window(QWidget):
         self.resize(1000, 700)
         self.setAcceptDrops(True)
         self.settings = QSettings("ResolveMediaAssistant", "Desktop")
+        self.history = None
+        self.history_error = ''
+        try:
+            self.history = History()
+        except Exception as exc:
+            self.history_error = str(exc)
         self.media = []
         self.jobs = []
         self.failed_jobs = []
@@ -123,6 +130,24 @@ class Window(QWidget):
         for w in (self.stop, self.retry, self.open_output):
             row.addWidget(w)
         q.addLayout(row)
+        history_page = QWidget()
+        h = QVBoxLayout(history_page)
+        self.tabs.addTab(history_page, 'History')
+        h.addWidget(QLabel('Local conversion history. Select a row to see diagnostic details.'))
+        self.history_table = QTableWidget(0, 4)
+        self.history_table.setHorizontalHeaderLabels(['Date', 'Source', 'Output', 'Result'])
+        self.history_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.history_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        self.history_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        h.addWidget(self.history_table)
+        self.history_details = QPlainTextEdit()
+        self.history_details.setReadOnly(True)
+        h.addWidget(self.history_details)
+        self.history_table.currentCellChanged.connect(self.show_history_details)
+        refresh = QPushButton('Refresh history')
+        refresh.clicked.connect(self.refresh_history)
+        h.addWidget(refresh)
+        self.refresh_history()
         self.stop.setEnabled(False)
         self.retry.setEnabled(False)
         self.start_button.setEnabled(False)
@@ -131,6 +156,12 @@ class Window(QWidget):
         self.clear_button.clicked.connect(self.clear)
         self.browse.clicked.connect(self.choose_output)
         self.purpose.currentIndexChanged.connect(self.preview)
+        self.purpose.currentIndexChanged.connect(lambda: self.settings.setValue('purpose', self.purpose.currentData()))
+        self.quality.currentIndexChanged.connect(lambda: self.settings.setValue('quality', self.quality.currentData()))
+        self.recursive.toggled.connect(lambda value: self.settings.setValue('recursive', value))
+        self.purpose.setCurrentIndex(max(0, self.purpose.findData(self.settings.value('purpose', 'auto'))))
+        self.quality.setCurrentIndex(max(0, self.quality.findData(self.settings.value('quality', 'high'))))
+        self.recursive.setChecked(self.settings.value('recursive', False, type=bool))
         self.quality.currentIndexChanged.connect(self.preview)
         self.output.textChanged.connect(self.preview)
         self.start_button.clicked.connect(self.start)
@@ -141,6 +172,33 @@ class Window(QWidget):
         if dependencies():
             QMessageBox.warning(self, "Missing dependencies",
                 "Install FFmpeg and FFprobe before converting. Missing: " + ", ".join(dependencies()))
+
+    def refresh_history(self):
+        try:
+            self.history_rows = self.history.recent() if self.history else []
+            self.history_table.setRowCount(len(self.history_rows))
+            for i, row in enumerate(self.history_rows):
+                for j, value in enumerate(row[:4]):
+                    item = QTableWidgetItem(value)
+                    item.setToolTip(value)
+                    self.history_table.setItem(i, j, item)
+            if not self.history:
+                self.history_details.setPlainText('History unavailable: ' + self.history_error)
+        except Exception as exc:
+            self.history_details.setPlainText(str(exc))
+
+    def show_history_details(self, row, *args):
+        rows = getattr(self, 'history_rows', [])
+        if 0 <= row < len(rows):
+            self.history_details.setPlainText(rows[row][4])
+
+    def save_history(self, p, status, details=''):
+        if self.history:
+            try:
+                self.history.add(p.media.path, p.output, status, details)
+                self.refresh_history()
+            except Exception as exc:
+                self.log.appendPlainText('Could not save history: ' + str(exc))
 
     def busy(self):
         return self.current is not None or (self.scanner is not None and self.scanner.isRunning())
@@ -279,6 +337,9 @@ class Window(QWidget):
         self.index = self.success = self.failed = 0
         self.cancelled = False
         self.started = time.monotonic()
+        self.overall.setValue(0)
+        self.file_progress.setRange(0, 100)
+        self.file_progress.setValue(0)
         self.settings.setValue("output", self.output.text())
         self.set_controls(False)
         self.retry.setEnabled(False)
@@ -353,6 +414,7 @@ class Window(QWidget):
         i, p = self.current
         self.failed += 1
         self.failed_jobs.append((i, p))
+        self.save_history(p, 'Failed', error)
         self.table.setItem(i, 4, QTableWidgetItem("Failed"))
         self.log.appendPlainText(f"{p.media.path.name}: {explain_error(error)}\nTechnical details: {error}")
 
@@ -364,6 +426,7 @@ class Window(QWidget):
         try:
             if self.cancelled:
                 self.table.setItem(i, 4, QTableWidgetItem("Cancelled"))
+                self.save_history(p, 'Cancelled')
             elif code != 0 or exit_status != QProcess.ExitStatus.NormalExit:
                 raise RuntimeError(self.errors or f"FFmpeg exited with code {code}")
             else:
@@ -375,6 +438,7 @@ class Window(QWidget):
                 # Atomic, non-overwriting publication on the destination filesystem.
                 os.link(self.temporary, p.output)
                 self.success += 1
+                self.save_history(p, 'Complete', self.errors)
                 self.file_progress.setRange(0, 100)
                 self.file_progress.setValue(100)
                 self.table.setItem(i, 4, QTableWidgetItem("Complete"))
